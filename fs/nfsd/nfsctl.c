@@ -278,6 +278,10 @@ static ssize_t write_unlock_ip(struct file *file, char *buf, size_t size)
  *
  * Experimental.
  *
+ * Releases NLM locks on the file system and, if nfsd is running, revokes
+ * all NFSv4 open, lock and delegation state on it so that nfsd no longer
+ * holds files open there.
+ *
  * Input:
  *			buf:	'\n'-terminated C string containing the
  *				absolute pathname of a local file system
@@ -292,6 +296,7 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 	struct path path;
 	char *fo_path;
 	int error;
+	struct nfsd_net *nn;
 
 	/* sanity check */
 	if (size == 0)
@@ -318,6 +323,12 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 	 * 3.  Is that directory the root of an exported file system?
 	 */
 	error = nlmsvc_unlock_all_by_sb(path.dentry->d_sb);
+
+	mutex_lock(&nfsd_mutex);
+	nn = net_generic(netns(file), nfsd_net_id);
+	if (nn->nfsd_net_up)
+		nfsd4_revoke_states(netns(file), path.dentry->d_sb);
+	mutex_unlock(&nfsd_mutex);
 
 	path_put(&path);
 	return error;

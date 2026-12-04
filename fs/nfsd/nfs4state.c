@@ -7103,6 +7103,147 @@ nfsd_inject_recall_delegations(u64 max)
 }
 #endif /* CONFIG_NFSD_FAULT_INJECTION */
 
+static bool nfs4_file_is_on_sb(struct file *f, struct super_block *sb)
+{
+	return f && file_inode(f)->i_sb == sb;
+}
+
+/*
+ * Return true if @s is an open, lock or delegation stateid whose nfs4_file
+ * holds an open struct file on @sb. Must be called with cl_lock held.
+ */
+static bool nfs4_stid_is_on_sb(struct nfs4_stid *s, struct super_block *sb)
+{
+	struct nfs4_file *fp = s->sc_file;
+	bool ret = false;
+	int i;
+
+	if (!fp)
+		return false;
+
+	spin_lock(&fp->fi_lock);
+	switch (s->sc_type) {
+	case NFS4_OPEN_STID:
+	case NFS4_LOCK_STID:
+		for (i = 0; i < ARRAY_SIZE(fp->fi_fds); i++) {
+			if (nfs4_file_is_on_sb(fp->fi_fds[i], sb)) {
+				ret = true;
+				break;
+			}
+		}
+		break;
+	case NFS4_DELEG_STID:
+		ret = nfs4_file_is_on_sb(fp->fi_deleg_file, sb);
+		break;
+	}
+	spin_unlock(&fp->fi_lock);
+	return ret;
+}
+
+/*
+ * Find one stateid of @clp that pins @sb, and take a reference to it.
+ */
+static struct nfs4_stid *find_one_sb_stid(struct nfs4_client *clp,
+					  struct super_block *sb)
+{
+	struct nfs4_stid *stid;
+	int id = 0;
+
+	spin_lock(&clp->cl_lock);
+	idr_for_each_entry(&clp->cl_stateids, stid, id) {
+		if (nfs4_stid_is_on_sb(stid, sb)) {
+			refcount_inc(&stid->sc_count);
+			break;
+		}
+	}
+	spin_unlock(&clp->cl_lock);
+	return stid;
+}
+
+static void revoke_one_stid(struct nfs4_stid *s)
+{
+	struct nfs4_ol_stateid *stp;
+	struct nfs4_delegation *dp;
+	bool unhashed;
+
+	switch (s->sc_type) {
+	case NFS4_OPEN_STID:
+		stp = openlockstateid(s);
+		mutex_lock_nested(&stp->st_mutex, OPEN_STATEID_MUTEX);
+		if (s->sc_type == NFS4_OPEN_STID) {
+			/* Make further use of this stateid fail */
+			nfs4_unhash_stid(s);
+			/* Also releases the lock stateids under this open */
+			release_open_stateid(stp);
+		}
+		mutex_unlock(&stp->st_mutex);
+		break;
+	case NFS4_LOCK_STID:
+		stp = openlockstateid(s);
+		mutex_lock_nested(&stp->st_mutex, LOCK_STATEID_MUTEX);
+		if (s->sc_type == NFS4_LOCK_STID)
+			release_lock_stateid(stp);
+		mutex_unlock(&stp->st_mutex);
+		break;
+	case NFS4_DELEG_STID:
+		dp = delegstateid(s);
+		spin_lock(&state_lock);
+		unhashed = unhash_delegation_locked(dp);
+		spin_unlock(&state_lock);
+		if (unhashed)
+			revoke_delegation(dp);
+		break;
+	}
+}
+
+/**
+ * nfsd4_revoke_states - revoke all NFSv4 state on a superblock
+ * @net: the network namespace
+ * @sb: the super_block of the local filesystem
+ *
+ * Release every open, lock and delegation stateid held by any NFSv4 client
+ * on files of @sb, so that nfsd no longer holds open files there and the
+ * filesystem can be unmounted. Clients get NFS4ERR_BAD_STATEID (or see the
+ * delegation as revoked) on their next use of these stateids.
+ *
+ * pNFS layout stateids are not handled.
+ *
+ * The caller must hold nfsd_mutex and nfsd must be running in @net.
+ */
+void nfsd4_revoke_states(struct net *net, struct super_block *sb)
+{
+	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
+	unsigned int idhashval;
+
+	lockdep_assert_held(&nfsd_mutex);
+
+	for (idhashval = 0; idhashval < CLIENT_HASH_SIZE; idhashval++) {
+		struct list_head *head = &nn->conf_id_hashtbl[idhashval];
+		struct nfs4_client *clp;
+retry:
+		spin_lock(&nn->client_lock);
+		list_for_each_entry(clp, head, cl_idhash) {
+			struct nfs4_stid *stid;
+
+			if (is_client_expired(clp))
+				continue;
+			stid = find_one_sb_stid(clp, sb);
+			if (!stid)
+				continue;
+			/* Keep the client from being expired meanwhile */
+			atomic_inc(&clp->cl_refcount);
+			spin_unlock(&nn->client_lock);
+
+			revoke_one_stid(stid);
+			nfs4_put_stid(stid);
+			put_client_renew(clp);
+			cond_resched();
+			goto retry;
+		}
+		spin_unlock(&nn->client_lock);
+	}
+}
+
 /*
  * Since the lifetime of a delegation isn't limited to that of an open, a
  * client may quite reasonably hang on to a delegation as long as it has
