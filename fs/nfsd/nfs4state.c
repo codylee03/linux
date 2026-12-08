@@ -469,6 +469,8 @@ find_any_file(struct nfs4_file *f)
 {
 	struct file *ret;
 
+	if (!f)
+		return NULL;
 	spin_lock(&f->fi_lock);
 	ret = __nfs4_get_fd(f, O_RDWR);
 	if (!ret) {
@@ -5798,6 +5800,17 @@ init_lock_stateid(struct nfs4_ol_stateid *stp, struct nfs4_lockowner *lo,
 	mutex_lock_nested(&stp->st_mutex, OPEN_STATEID_MUTEX);
 retry:
 	spin_lock(&clp->cl_lock);
+	/*
+	 * The open stateid may have been closed or revoked (see
+	 * nfsd4_revoke_states()) after nfsd4_lock() dropped its st_mutex.
+	 * Don't hang a new lock stateid off an unhashed open stateid: it
+	 * would be left pointing at freed memory once the open is released.
+	 */
+	if (list_empty(&open_stp->st_perfile)) {
+		spin_unlock(&clp->cl_lock);
+		mutex_unlock(&stp->st_mutex);
+		return NULL;
+	}
 	spin_lock(&fp->fi_lock);
 	retstp = find_lock_stateid(lo, fp);
 	if (retstp)
