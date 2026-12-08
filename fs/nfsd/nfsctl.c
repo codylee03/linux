@@ -295,7 +295,7 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 {
 	struct path path;
 	char *fo_path;
-	int error;
+	int error, ret = 0;
 	struct nfsd_net *nn;
 
 	/* sanity check */
@@ -327,11 +327,11 @@ static ssize_t write_unlock_fs(struct file *file, char *buf, size_t size)
 	mutex_lock(&nfsd_mutex);
 	nn = net_generic(netns(file), nfsd_net_id);
 	if (nn->nfsd_net_up)
-		nfsd4_revoke_states(netns(file), path.dentry->d_sb);
+		ret = nfsd4_revoke_states(netns(file), path.dentry->d_sb);
 	mutex_unlock(&nfsd_mutex);
 
 	path_put(&path);
-	return error;
+	return error ? error : ret;
 }
 
 /**
