@@ -33,6 +33,7 @@
 */
 
 #include <linux/file.h>
+#include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/namei.h>
@@ -7173,7 +7174,16 @@ static struct nfs4_stid *find_one_sb_stid(struct nfs4_client *clp,
 	return stid;
 }
 
-static void revoke_one_stid(struct nfs4_stid *s)
+/*
+ * Revoke @s. The caller holds a reference to @s.
+ *
+ * Returns false if the stateid's st_mutex is held by someone else. The
+ * caller must then drop its reference and retry later: a v4.0 CLOSE holds
+ * st_mutex while it waits in move_to_close_lru() for all other references
+ * to go away, so sleeping on st_mutex here while holding a reference would
+ * deadlock.
+ */
+static bool revoke_one_stid(struct nfs4_stid *s)
 {
 	struct nfs4_ol_stateid *stp;
 	struct nfs4_delegation *dp;
@@ -7182,7 +7192,8 @@ static void revoke_one_stid(struct nfs4_stid *s)
 	switch (s->sc_type) {
 	case NFS4_OPEN_STID:
 		stp = openlockstateid(s);
-		mutex_lock_nested(&stp->st_mutex, OPEN_STATEID_MUTEX);
+		if (!mutex_trylock(&stp->st_mutex))
+			return false;
 		if (s->sc_type == NFS4_OPEN_STID) {
 			/* Make further use of this stateid fail */
 			nfs4_unhash_stid(s);
@@ -7193,7 +7204,8 @@ static void revoke_one_stid(struct nfs4_stid *s)
 		break;
 	case NFS4_LOCK_STID:
 		stp = openlockstateid(s);
-		mutex_lock_nested(&stp->st_mutex, LOCK_STATEID_MUTEX);
+		if (!mutex_trylock(&stp->st_mutex))
+			return false;
 		if (s->sc_type == NFS4_LOCK_STID)
 			release_lock_stateid(stp);
 		mutex_unlock(&stp->st_mutex);
@@ -7207,7 +7219,12 @@ static void revoke_one_stid(struct nfs4_stid *s)
 			revoke_delegation(dp);
 		break;
 	}
+	return true;
 }
+
+/* How long nfsd4_revoke_states() waits for busy stateids, in ms */
+#define REVOKE_BUSY_RETRY_MS	10
+#define REVOKE_BUSY_MAX_RETRIES	500
 
 /**
  * nfsd4_revoke_states - revoke all NFSv4 state on a superblock
@@ -7222,11 +7239,15 @@ static void revoke_one_stid(struct nfs4_stid *s)
  * pNFS layout stateids are not handled.
  *
  * The caller must hold nfsd_mutex and nfsd must be running in @net.
+ *
+ * Returns 0, or -EAGAIN if some stateids stayed busy for too long; they
+ * are left in place and the caller may try again.
  */
-void nfsd4_revoke_states(struct net *net, struct super_block *sb)
+int nfsd4_revoke_states(struct net *net, struct super_block *sb)
 {
 	struct nfsd_net *nn = net_generic(net, nfsd_net_id);
 	unsigned int idhashval;
+	unsigned int busy = 0;
 
 	lockdep_assert_held(&nfsd_mutex);
 
@@ -7247,14 +7268,23 @@ retry:
 			atomic_inc(&clp->cl_refcount);
 			spin_unlock(&nn->client_lock);
 
-			revoke_one_stid(stid);
+			if (revoke_one_stid(stid)) {
+				nfs4_put_stid(stid);
+				put_client_renew(clp);
+				cond_resched();
+				goto retry;
+			}
+			/* Busy: let the holder of st_mutex finish first */
 			nfs4_put_stid(stid);
 			put_client_renew(clp);
-			cond_resched();
+			if (++busy > REVOKE_BUSY_MAX_RETRIES)
+				return -EAGAIN;
+			msleep(REVOKE_BUSY_RETRY_MS);
 			goto retry;
 		}
 		spin_unlock(&nn->client_lock);
 	}
+	return 0;
 }
 
 /*
